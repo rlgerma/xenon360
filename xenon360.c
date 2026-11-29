@@ -622,6 +622,177 @@ cleanup:
     return rc;
 }
 
+
+#define MAX_WIRED 4
+
+typedef struct {
+    int slot;
+    libusb_device_handle *handle;
+    struct libusb_transfer *xfer;
+    uint8_t buf[64];
+    state_t state;
+    vhid_t *vhid;
+    bool verbose;
+    bool keyboard_mode;
+    bool claimed;
+} wired_dev_t;
+
+static void LIBUSB_CALL wired_cb(struct libusb_transfer *xfer) {
+    wired_dev_t *d = (wired_dev_t *)xfer->user_data;
+
+    if (xfer->status == LIBUSB_TRANSFER_COMPLETED) {
+        if (d->keyboard_mode && d->slot != 0) {
+            // Keyboard injection is shared: only the first controller may type.
+        } else {
+            process_packet(xfer->buffer, xfer->actual_length, &d->state, d->verbose, d->vhid);
+        }
+    } else if (xfer->status == LIBUSB_TRANSFER_NO_DEVICE) {
+        fprintf(stderr, "\nManette %d debranchee.\n", d->slot + 1);
+        if (d->keyboard_mode) release_all_keys(&d->state);
+        return;
+    } else if (xfer->status == LIBUSB_TRANSFER_CANCELLED) {
+        return;
+    } else if (xfer->status != LIBUSB_TRANSFER_TIMED_OUT) {
+        fprintf(stderr, "\nManette %d transfer status %d\n", d->slot + 1, xfer->status);
+        return;
+    }
+
+    if (!keep_running) return;
+    int r = libusb_submit_transfer(xfer);
+    if (r < 0 && r != LIBUSB_ERROR_NO_DEVICE) {
+        fprintf(stderr, "submit_transfer manette %d echec: %s\n", d->slot + 1, libusb_error_name(r));
+    }
+}
+
+static int run_wired(libusb_context *ctx, bool gamepad_mode, bool verbose) {
+    wired_dev_t devs[MAX_WIRED] = {0};
+    int n = 0;
+    int rc = 0;
+
+    libusb_device **list;
+    ssize_t cnt = libusb_get_device_list(ctx, &list);
+    if (cnt < 0) return 1;
+
+    for (ssize_t i = 0; i < cnt && n < MAX_WIRED; i++) {
+        struct libusb_device_descriptor desc;
+        if (libusb_get_device_descriptor(list[i], &desc) < 0) continue;
+        for (const known_device_t *k = known; k->vid; k++) {
+            if (desc.idVendor != k->vid || desc.idProduct != k->pid) continue;
+            libusb_device_handle *h = NULL;
+            if (libusb_open(list[i], &h) < 0) break;
+            int r = libusb_claim_interface(h, 0);
+            if (r < 0) {
+                fprintf(stderr, "claim_interface failed (%s): %s\n", k->name, libusb_error_name(r));
+                fprintf(stderr, "Sur macOS Tahoe le driver natif Apple peut avoir pris la main.\n");
+                libusb_close(h);
+                break;
+            }
+            devs[n].slot = n;
+            devs[n].handle = h;
+            devs[n].claimed = true;
+            devs[n].verbose = verbose;
+            devs[n].keyboard_mode = !gamepad_mode;
+            printf("Detecte : %s (VID 0x%04X PID 0x%04X) -> manette %d\n",
+                   k->name, k->vid, k->pid, n + 1);
+            n++;
+            break;
+        }
+    }
+    libusb_free_device_list(list, 1);
+
+    if (n == 0) {
+        fprintf(stderr, "Impossible d'ouvrir une manette.\n");
+        return 1;
+    }
+
+    if (gamepad_mode) {
+        printf("Mode GAMEPAD (HID virtuel, whammy/tilt analogiques)\n");
+        for (int i = 0; i < n; i++) {
+            devs[i].vhid = vhid_create_slot(i);
+            if (!devs[i].vhid) {
+                fprintf(stderr, "\nImpossible de creer le gamepad virtuel %d.\n", i + 1);
+                fprintf(stderr, "Sur Apple Silicon il faut desactiver SIP + AMFI :\n");
+                fprintf(stderr, "  1. Reboot en Recovery (Eteindre puis tenir bouton power)\n");
+                fprintf(stderr, "  2. Utilitaires > Terminal > csrutil disable\n");
+                fprintf(stderr, "  3. Reboot normal\n");
+                fprintf(stderr, "  4. sudo nvram boot-args=\"amfi_get_out_of_my_way=1\"\n");
+                fprintf(stderr, "  5. Reboot\n");
+                fprintf(stderr, "Sinon utilise le mode clavier par defaut (sans -g).\n");
+                rc = 1;
+                goto cleanup;
+            }
+            printf("Gamepad virtuel cree : \"Xenon360 Virtual Guitar Slot %d\"\n", i + 1);
+        }
+        printf("Mapping HID :\n");
+        printf("  Boutons 1-5 = frettes  |  Bouton 6=Start, 7=Back\n");
+        printf("  Axe Z = whammy (analogique)  |  Axe Rz = tilt (analogique)\n");
+        printf("  Hat switch = strum (haut/bas)\n");
+        printf("\nDans Clone Hero : Settings > Controls > un device par joueur, remap boutons.\n");
+    } else {
+        printf("Mode CLAVIER (Clone Hero default keymap):\n");
+        printf("  Vert=A  Rouge=S  Jaune=J  Bleu=K  Orange=L\n");
+        printf("  Strum Up/Down = fleches  |  Tilt (star power) = Espace\n");
+        printf("  Start=Entree  Back=Echap\n");
+        printf("  (Whammy analogique non supporte en mode clavier, lance avec -g)\n\n");
+        if (n > 1) {
+            printf("ATTENTION : %d manettes, mais le clavier est partage : seule la manette 1 est active.\n", n);
+            printf("Pour multi-joueur, utilise --gamepad (necessite SIP/AMFI off).\n");
+        }
+
+        if (check_accessibility_permission()) {
+            printf("OK : permission Accessibilite accordee, injection clavier active.\n");
+        } else {
+            printf("ATTENTION : permission Accessibilite NON accordee.\n");
+            printf("  Les touches ne seront PAS envoyees aux jeux.\n");
+            printf("  macOS a affiche une popup. Va dans :\n");
+            printf("  Reglages > Confidentialite et securite > Accessibilite\n");
+            printf("  Active Terminal (ou l'app depuis laquelle tu lances ce binaire).\n");
+            printf("  Puis relance ce binaire.\n");
+        }
+    }
+    printf("\nConnecte (%d manette%s). Ctrl-C pour quitter.\n\n", n, n > 1 ? "s" : "");
+    if (verbose) printf("Mode verbose actif (affiche chaque changement d'etat).\n\n");
+
+    for (int i = 0; i < n; i++) {
+        devs[i].xfer = libusb_alloc_transfer(0);
+        if (!devs[i].xfer) { rc = 1; goto cleanup; }
+        libusb_fill_interrupt_transfer(devs[i].xfer, devs[i].handle, 0x81,
+                                       devs[i].buf, sizeof(devs[i].buf),
+                                       wired_cb, &devs[i], 0);
+        int r = libusb_submit_transfer(devs[i].xfer);
+        if (r < 0) {
+            fprintf(stderr, "submit_transfer manette %d echec : %s\n", i + 1, libusb_error_name(r));
+            libusb_free_transfer(devs[i].xfer);
+            devs[i].xfer = NULL;
+            rc = 1;
+            goto cleanup;
+        }
+    }
+
+    while (keep_running) {
+        struct timeval tv = {0, 100000};
+        libusb_handle_events_timeout(ctx, &tv);
+    }
+
+cleanup:
+    for (int i = 0; i < n; i++) {
+        if (devs[i].xfer) libusb_cancel_transfer(devs[i].xfer);
+    }
+    for (int drain = 0; drain < 10; drain++) {
+        struct timeval tv = {0, 50000};
+        libusb_handle_events_timeout(ctx, &tv);
+    }
+    printf("\nLiberation...\n");
+    for (int i = 0; i < n; i++) {
+        if (devs[i].xfer) libusb_free_transfer(devs[i].xfer);
+        if (!gamepad_mode) release_all_keys(&devs[i].state);
+        if (devs[i].vhid) vhid_destroy(devs[i].vhid);
+        if (devs[i].claimed) libusb_release_interface(devs[i].handle, 0);
+        libusb_close(devs[i].handle);
+    }
+    return rc;
+}
+
 #ifndef XENON360_NO_MAIN
 int main(int argc, char **argv) {
     bool verbose = false;
@@ -660,90 +831,9 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    printf("Detecte : %s (VID 0x%04X PID 0x%04X)\n", wired_match->name, wired_match->vid, wired_match->pid);
-
-    int r = libusb_claim_interface(handle, 0);
-    if (r < 0) {
-        fprintf(stderr, "claim_interface failed: %s\n", libusb_error_name(r));
-        fprintf(stderr, "Sur macOS Tahoe le driver natif Apple peut avoir pris la main.\n");
-        fprintf(stderr, "Essaie de debrancher/rebrancher, ou redemarre.\n");
-        libusb_close(handle);
-        libusb_exit(ctx);
-        return 1;
-    }
-
-    printf("Connecte. Ctrl-C pour quitter.\n");
-
-    vhid_t *vhid = NULL;
-    if (gamepad_mode) {
-        printf("Mode GAMEPAD (HID virtuel, whammy/tilt analogiques)\n");
-        vhid = vhid_create();
-        if (!vhid) {
-            fprintf(stderr, "\nImpossible de creer le gamepad virtuel.\n");
-            fprintf(stderr, "Sur Apple Silicon il faut desactiver SIP + AMFI :\n");
-            fprintf(stderr, "  1. Reboot en Recovery (Eteindre puis tenir bouton power)\n");
-            fprintf(stderr, "  2. Utilitaires > Terminal > csrutil disable\n");
-            fprintf(stderr, "  3. Reboot normal\n");
-            fprintf(stderr, "  4. sudo nvram boot-args=\"amfi_get_out_of_my_way=1\"\n");
-            fprintf(stderr, "  5. Reboot\n");
-            fprintf(stderr, "Sinon utilise le mode clavier par defaut (sans -g).\n");
-            libusb_release_interface(handle, 0);
-            libusb_close(handle);
-            libusb_exit(ctx);
-            return 1;
-        }
-        printf("Gamepad virtuel cree : \"Xenon360 Virtual Guitar\"\n");
-        printf("Mapping HID :\n");
-        printf("  Boutons 1-5 = frettes  |  Bouton 6=Start, 7=Back\n");
-        printf("  Axe Z = whammy (analogique)  |  Axe Rz = tilt (analogique)\n");
-        printf("  Hat switch = strum (haut/bas)\n");
-        printf("\nDans Clone Hero : Settings > Controls > nouveau device, remap boutons.\n");
-    } else {
-        printf("Mode CLAVIER (Clone Hero default keymap):\n");
-        printf("  Vert=A  Rouge=S  Jaune=J  Bleu=K  Orange=L\n");
-        printf("  Strum Up/Down = fleches  |  Tilt (star power) = Espace\n");
-        printf("  Start=Entree  Back=Echap\n");
-        printf("  (Whammy analogique non supporte en mode clavier, lance avec -g)\n\n");
-
-        bool trusted = check_accessibility_permission();
-        if (trusted) {
-            printf("OK : permission Accessibilite accordee, injection clavier active.\n");
-        } else {
-            printf("ATTENTION : permission Accessibilite NON accordee.\n");
-            printf("  Les touches ne seront PAS envoyees aux jeux.\n");
-            printf("  macOS a affiche une popup. Va dans :\n");
-            printf("  Reglages > Confidentialite et securite > Accessibilite\n");
-            printf("  Active Terminal (ou l'app depuis laquelle tu lances ce binaire).\n");
-            printf("  Puis relance ce binaire.\n");
-        }
-    }
-    printf("\n");
-    if (verbose) printf("Mode verbose actif (affiche chaque changement d'etat).\n\n");
-
-    state_t state = {0};
-    uint8_t buf[64];
-
-    while (keep_running) {
-        int transferred = 0;
-        r = libusb_interrupt_transfer(handle, 0x81, buf, sizeof(buf), &transferred, 100);
-        if (r == LIBUSB_ERROR_TIMEOUT) continue;
-        if (r == LIBUSB_ERROR_NO_DEVICE) {
-            fprintf(stderr, "\nDevice debranche.\n");
-            break;
-        }
-        if (r < 0) {
-            fprintf(stderr, "\ntransfer error: %s\n", libusb_error_name(r));
-            break;
-        }
-        process_packet(buf, transferred, &state, verbose, vhid);
-    }
-
-    if (!gamepad_mode) release_all_keys(&state);
-    printf("\nLiberation...\n");
-    if (vhid) vhid_destroy(vhid);
-    libusb_release_interface(handle, 0);
     libusb_close(handle);
+    int rc = run_wired(ctx, gamepad_mode, verbose);
     libusb_exit(ctx);
-    return 0;
+    return rc;
 }
 #endif
